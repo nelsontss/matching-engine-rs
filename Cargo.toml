@@ -1,0 +1,36 @@
+[package]
+name = "matching-engine-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A generic, exchange-agnostic matching engine"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+documentation = "https://docs.rs/matching-engine-rs"
+keywords = ["matching-engine", "trading", "orderbook", "finance"]
+categories = ["finance"]
+exclude = ["AGENTS.md", ".github/*"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+
+[features]
+
+[dev-dependencies]
+criterion = "0.7"
+
+[lib]
+bench = false
+
+[[bench]]
+name = "engine"
+harness = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
