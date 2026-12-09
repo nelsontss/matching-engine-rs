@@ -7,19 +7,24 @@ description = "A generic, exchange-agnostic matching engine"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 documentation = "https://docs.rs/matching-engine-rs"
+repository = "https://github.com/nelsontss/matching-engine-rs"
 keywords = ["matching-engine", "trading", "orderbook", "finance"]
 categories = ["finance"]
-exclude = ["AGENTS.md", ".github/*"]
+exclude = ["AGENTS.md", ".github/*", "fuzz", "proptest-regressions"]
 
 [package.metadata.docs.rs]
 all-features = true
 
 [dependencies]
+orderbook-l2 = "0.1.1"
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [features]
+fuzzing = []
 
 [dev-dependencies]
 criterion = "0.7"
+proptest = "1"
 
 [lib]
 bench = false

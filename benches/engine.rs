@@ -2,17 +2,27 @@
 
 #![allow(missing_docs)]
 
-use criterion::{Criterion, criterion_group, criterion_main};
+#[path = "engine/cancel.rs"]
+mod cancel;
+#[path = "engine/common.rs"]
+mod common;
+#[path = "engine/events.rs"]
+mod events;
+#[path = "engine/mixed.rs"]
+mod mixed;
+#[path = "engine/submit.rs"]
+mod submit;
+#[path = "engine/sweep.rs"]
+mod sweep;
 
-fn engine(c: &mut Criterion) {
-    let mut group = c.benchmark_group("engine");
+use criterion::{criterion_group, criterion_main};
 
-    group.bench_function("placeholder", |bencher| {
-        bencher.iter(|| 0_u64);
-    });
-
-    group.finish();
-}
-
-criterion_group!(benches, engine);
+criterion_group!(
+    benches,
+    submit::benches,
+    cancel::benches,
+    mixed::benches,
+    sweep::benches,
+    events::benches,
+);
 criterion_main!(benches);
