@@ -40,5 +40,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rejections, book levels and live orders against a naive independent engine.
 - `cargo-fuzz` target with a `fuzzing` feature exposing the reference oracle and
   invariant checker, plus a scheduled fuzz workflow.
+- Release workflow that publishes to crates.io and creates a GitHub Release from
+  the matching changelog section on `v*` tags.
 - Subscriptions use a single bounded `tokio::sync::broadcast` ring; lagging
   subscribers lose the oldest events and observe sequence gaps.

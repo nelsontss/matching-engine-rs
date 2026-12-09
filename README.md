@@ -189,6 +189,21 @@ cargo fuzz run engine -- -max_total_time=60
 The target decodes arbitrary bytes into submit/cancel commands and compares the
 engine against the reference matcher. See `fuzz/README.md`.
 
+## Releasing
+
+Pushing a `v*` tag whose name matches the manifest version publishes the crate
+to crates.io and creates a GitHub Release from the matching `CHANGELOG.md`
+section:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The publish job runs in the `release` environment and needs a
+`CARGO_REGISTRY_TOKEN` secret there. The GitHub Release is created only after
+the crate is published, and a re-run leaves an existing release alone.
+
 ## License
 
 Licensed under either of MIT or Apache-2.0, at your option.
