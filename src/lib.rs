@@ -13,6 +13,12 @@
 //! that falls behind loses the oldest events, and the sequence numbers of the
 //! events it still receives reveal the gap.
 //!
+//! Commands can instead collect their events synchronously:
+//! [`Engine::submit_with_events`], [`Engine::cancel_with_events`],
+//! [`Engine::submit_to`], and [`Engine::cancel_to`]. Those methods never touch
+//! the bounded broadcast buffer, so a large sweep loses nothing; they advance
+//! the sequence but do not publish to broadcast subscribers.
+//!
 //! [`Engine::checkpoint`] exports the full in-memory state and
 //! [`Engine::restore`] validates and rebuilds it. Serialization and durability
 //! belong to the caller.

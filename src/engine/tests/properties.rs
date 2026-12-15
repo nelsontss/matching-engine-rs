@@ -509,4 +509,72 @@ proptest! {
             prop_assert_eq!(actual_orders, reference.live_orders());
         }
     }
+
+    #[test]
+    fn collecting_and_broadcast_agree(commands in command_sequences()) {
+        let mut broadcast_engine = Engine::new();
+        let mut collecting_engine = Engine::new();
+        let mut events = broadcast_engine.subscribe();
+
+        for command in &commands {
+            match command {
+                Command::Submit {
+                    side,
+                    price,
+                    quantity,
+                    time_in_force,
+                } => {
+                    let order = new_order(*side, *price, *quantity, *time_in_force);
+                    let broadcast_result = broadcast_engine.submit(order);
+                    let collecting_result = collecting_engine.submit_with_events(order);
+                    let published = drain(&mut events);
+
+                    match (broadcast_result, collecting_result) {
+                        (Ok(broadcast_id), Ok((collecting_id, collected))) => {
+                            prop_assert_eq!(broadcast_id, collecting_id);
+                            prop_assert_eq!(collected, published);
+                        }
+                        (Err(broadcast_error), Err(collecting_error)) => {
+                            prop_assert_eq!(broadcast_error, collecting_error);
+                            prop_assert!(published.is_empty());
+                        }
+                        (broadcast_outcome, collecting_outcome) => prop_assert!(
+                            false,
+                            "outcomes diverged: {:?} vs {:?}",
+                            broadcast_outcome,
+                            collecting_outcome
+                        ),
+                    }
+                }
+                Command::Cancel(id) => {
+                    let id = OrderId::new(*id);
+                    let broadcast_result = broadcast_engine.cancel(id);
+                    let collecting_result = collecting_engine.cancel_with_events(id);
+                    let published = drain(&mut events);
+
+                    match (broadcast_result, collecting_result) {
+                        (Ok(broadcast_quantity), Ok((collecting_quantity, collected))) => {
+                            prop_assert_eq!(broadcast_quantity, collecting_quantity);
+                            prop_assert_eq!(collected, published);
+                        }
+                        (Err(broadcast_error), Err(collecting_error)) => {
+                            prop_assert_eq!(broadcast_error, collecting_error);
+                            prop_assert!(published.is_empty());
+                        }
+                        (broadcast_outcome, collecting_outcome) => prop_assert!(
+                            false,
+                            "outcomes diverged: {:?} vs {:?}",
+                            broadcast_outcome,
+                            collecting_outcome
+                        ),
+                    }
+                }
+            }
+
+            prop_assert_eq!(
+                broadcast_engine.checkpoint(),
+                collecting_engine.checkpoint()
+            );
+        }
+    }
 }

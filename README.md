@@ -10,7 +10,7 @@ It does no I/O, keeps no balances, owns no clock, and takes a single writer.
 
 ```toml
 [dependencies]
-matching-engine-rs = "0.1"
+matching-engine-rs = "0.2"
 ```
 
 Rust 1.85 or newer. Pre-1.0: the API may change between minor versions.
@@ -69,6 +69,17 @@ resynchronise.
 A slow subscriber is not allowed to block matching: it loses the oldest events
 and sees `RecvError::Lagged`. Subscribe before the commands you care about, and
 use the sequence numbers to notice what was lost.
+
+**Commands can collect their events synchronously.** `Engine::submit_with_events`
+and `Engine::cancel_with_events` return every event a command produced, in
+order, without touching the broadcast ring. A 1,024-level sweep emits 4,098
+events and loses none of them. `Engine::submit_to` and `Engine::cancel_to` are
+the callback forms and avoid allocating the event vector; the callback runs
+synchronously, must be cheap and infallible, and must not do I/O or call back
+into the engine. Collecting methods advance the sequence but do not publish to
+broadcast subscribers, so do not mix them with a subscriber that expects a
+complete stream; `submit` and `cancel` remain the broadcast sinks. Rejections
+emit nothing and leave the engine unchanged on both paths.
 
 **The book is a read-only view.** `Engine::book` exposes the aggregated
 `orderbook_l2::OrderBook` the engine maintains, and `Engine::order` returns a
@@ -196,8 +207,8 @@ to crates.io and creates a GitHub Release from the matching `CHANGELOG.md`
 section:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The publish job runs in the `release` environment and needs a

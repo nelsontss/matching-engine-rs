@@ -29,11 +29,70 @@ struct LiveOrder<P, Q> {
 
 type TopOfBook<P, Q> = (Option<Level<P, Q>>, Option<Level<P, Q>>);
 
+trait EventSink<P, Q> {
+    fn emit(&mut self, event: Event<P, Q>);
+}
+
+struct BroadcastSink<P, Q> {
+    sender: broadcast::Sender<Event<P, Q>>,
+}
+
+impl<P, Q> EventSink<P, Q> for BroadcastSink<P, Q> {
+    fn emit(&mut self, event: Event<P, Q>) {
+        let _ = self.sender.send(event);
+    }
+}
+
+struct VecSink<'a, P, Q> {
+    events: &'a mut Vec<Event<P, Q>>,
+}
+
+impl<P, Q> EventSink<P, Q> for VecSink<'_, P, Q> {
+    fn emit(&mut self, event: Event<P, Q>) {
+        self.events.push(event);
+    }
+}
+
+struct CallbackSink<F>(F);
+
+impl<P, Q, F> EventSink<P, Q> for CallbackSink<F>
+where
+    F: FnMut(Event<P, Q>),
+{
+    fn emit(&mut self, event: Event<P, Q>) {
+        (self.0)(event);
+    }
+}
+
+struct Emitter<'a, S> {
+    sequence: &'a mut Sequence,
+    sink: &'a mut S,
+}
+
+impl<S> Emitter<'_, S> {
+    fn emit<P, Q>(&mut self, kind: EventKind<P, Q>)
+    where
+        S: EventSink<P, Q>,
+    {
+        *self.sequence = Sequence::new(
+            self.sequence
+                .get()
+                .checked_add(1)
+                .expect("event sequence exhausted"),
+        );
+        self.sink.emit(Event {
+            sequence: *self.sequence,
+            kind,
+        });
+    }
+}
+
 /// A generic, exchange-agnostic matching engine.
 ///
 /// Orders enter through [`submit`](Engine::submit) and leave as an ordered
-/// stream of [`Event`]s obtained from [`subscribe`](Engine::subscribe). The
-/// aggregated book is readable through [`book`](Engine::book).
+/// stream of [`Event`]s obtained from [`subscribe`](Engine::subscribe), or
+/// synchronously through [`submit_with_events`](Engine::submit_with_events).
+/// The aggregated book is readable through [`book`](Engine::book).
 ///
 /// The engine is not concurrent: every mutation takes `&mut self`, so a single
 /// writer feeds it a totally ordered input stream.
@@ -99,6 +158,11 @@ where
     /// rested or was cancelled is reported on the event stream. A rejected
     /// submit changes nothing and publishes nothing.
     ///
+    /// Events are published to [`subscribe`](Engine::subscribe) subscribers.
+    /// To receive a command's events synchronously instead, see
+    /// [`submit_with_events`](Engine::submit_with_events) and
+    /// [`submit_to`](Engine::submit_to).
+    ///
     /// # Errors
     ///
     /// Returns [`Reject::QuantityNotPositive`] when the quantity is not
@@ -108,17 +172,108 @@ where
     /// order's level would overflow the quantity type, and
     /// [`Reject::IdExhausted`] when no order ids remain.
     pub fn submit(&mut self, order: NewOrder<P, Q>) -> Result<OrderId, Reject> {
+        let mut sink = BroadcastSink {
+            sender: self.broadcast.clone(),
+        };
+        self.submit_with_sink(order, &mut sink)
+    }
+
+    /// Submits an order and returns its identity together with every event the
+    /// command produced, in order.
+    ///
+    /// Events are collected synchronously into the returned vector and never
+    /// pass through the bounded broadcast ring, so a command that emits more
+    /// events than the ring capacity loses nothing. Sequence numbers and event
+    /// order are identical to [`submit`](Engine::submit).
+    ///
+    /// This method does not publish to [`subscribe`](Engine::subscribe)
+    /// subscribers. Use [`submit`](Engine::submit) when subscribers must
+    /// observe the command; mixing the two leaves gaps in a subscriber's
+    /// stream because the engine sequence still advances.
+    ///
+    /// A rejected submit returns the same [`Reject`] as [`submit`](Engine::submit), emits no
+    /// events and leaves the engine unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use matching_engine_rs::{Engine, EventKind, NewOrder};
+    ///
+    /// let mut engine: Engine = Engine::new();
+    /// let (id, events) = engine.submit_with_events(NewOrder::buy(100, 5)).unwrap();
+    ///
+    /// assert!(matches!(
+    ///     events.first().map(|event| &event.kind),
+    ///     Some(EventKind::Accepted { id: accepted, .. }) if *accepted == id
+    /// ));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the same rejections as [`submit`](Engine::submit).
+    pub fn submit_with_events(
+        &mut self,
+        order: NewOrder<P, Q>,
+    ) -> Result<(OrderId, Vec<Event<P, Q>>), Reject> {
+        let mut events = Vec::new();
+        let result = {
+            let mut sink = VecSink {
+                events: &mut events,
+            };
+            self.submit_with_sink(order, &mut sink)
+        };
+        result.map(|id| (id, events))
+    }
+
+    /// Submits an order and hands each produced event to `sink` in order.
+    ///
+    /// This is the allocation-free form of
+    /// [`submit_with_events`](Engine::submit_with_events): no intermediate
+    /// event vector is built. `sink` runs synchronously while the command is
+    /// applied; it must be cheap and infallible and must not perform I/O or
+    /// call back into the engine. A panic in `sink` leaves the engine
+    /// partially updated.
+    ///
+    /// Like [`submit_with_events`](Engine::submit_with_events), this does not
+    /// publish to [`subscribe`](Engine::subscribe) subscribers.
+    ///
+    /// A rejected submit does not call `sink` and returns the same [`Reject`]
+    /// as [`submit`](Engine::submit).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same rejections as [`submit`](Engine::submit).
+    pub fn submit_to<F>(&mut self, order: NewOrder<P, Q>, sink: F) -> Result<OrderId, Reject>
+    where
+        F: FnMut(Event<P, Q>),
+    {
+        let mut sink = CallbackSink(sink);
+        self.submit_with_sink(order, &mut sink)
+    }
+
+    fn submit_with_sink<S>(
+        &mut self,
+        order: NewOrder<P, Q>,
+        sink: &mut S,
+    ) -> Result<OrderId, Reject>
+    where
+        S: EventSink<P, Q>,
+    {
         let mut plan = std::mem::take(&mut self.plan);
-        let result = self.submit_with_plan(order, &mut plan);
+        let result = self.submit_with_plan(order, &mut plan, sink);
         self.plan = plan;
         result
     }
 
-    fn submit_with_plan(
+    fn submit_with_plan<S>(
         &mut self,
         order: NewOrder<P, Q>,
         plan: &mut Vec<(P, Q)>,
-    ) -> Result<OrderId, Reject> {
+        sink: &mut S,
+    ) -> Result<OrderId, Reject>
+    where
+        S: EventSink<P, Q>,
+    {
         plan.clear();
 
         if !order.quantity.is_positive() {
@@ -153,18 +308,27 @@ where
         }
 
         let id = self.assign_id()?;
-        let mut events = vec![EventKind::Accepted {
+        let Self {
+            book,
+            orders,
+            queues,
+            sequence,
+            ..
+        } = self;
+        let mut emitter = Emitter { sequence, sink };
+
+        emitter.emit(EventKind::Accepted {
             id,
             side: order.side,
             price: order.price,
             quantity: order.quantity,
             time_in_force: order.time_in_force,
-        }];
-        let filled = self.match_order(id, &order, plan, &mut events);
+        });
+        let filled = match_order(book, orders, queues, id, &order, plan, &mut emitter);
         let remaining = order.quantity - filled;
 
         if remaining.is_zero() {
-            events.push(EventKind::Done {
+            emitter.emit(EventKind::Done {
                 id,
                 reason: DoneReason::Filled,
                 filled,
@@ -173,9 +337,18 @@ where
         } else {
             match order.time_in_force {
                 TimeInForce::Gtc | TimeInForce::PostOnly => {
-                    self.rest(id, &order, remaining, filled, &mut events);
+                    rest(
+                        book,
+                        orders,
+                        queues,
+                        id,
+                        &order,
+                        remaining,
+                        filled,
+                        &mut emitter,
+                    );
                 }
-                TimeInForce::Ioc => events.push(EventKind::Done {
+                TimeInForce::Ioc => emitter.emit(EventKind::Done {
                     id,
                     reason: DoneReason::Cancelled,
                     filled,
@@ -187,18 +360,80 @@ where
             }
         }
 
-        self.publish(events);
-
         Ok(id)
     }
 
     /// Cancels a live order and returns the quantity removed from the book.
+    ///
+    /// Events are published to [`subscribe`](Engine::subscribe) subscribers.
+    /// To receive the command's events synchronously instead, see
+    /// [`cancel_with_events`](Engine::cancel_with_events) and
+    /// [`cancel_to`](Engine::cancel_to).
     ///
     /// # Errors
     ///
     /// Returns [`CancelError::Unknown`] when no live order carries the
     /// identity.
     pub fn cancel(&mut self, id: OrderId) -> Result<Q, CancelError> {
+        let mut sink = BroadcastSink {
+            sender: self.broadcast.clone(),
+        };
+        self.cancel_with_sink(id, &mut sink)
+    }
+
+    /// Cancels a live order and returns the removed quantity together with
+    /// every event the command produced, in order.
+    ///
+    /// Events are collected synchronously and never pass through the bounded
+    /// broadcast ring. Sequence numbers and event order are identical to
+    /// [`cancel`](Engine::cancel).
+    ///
+    /// This method does not publish to [`subscribe`](Engine::subscribe)
+    /// subscribers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CancelError::Unknown`] when no live order carries the
+    /// identity; no events are emitted and the engine is unchanged.
+    pub fn cancel_with_events(
+        &mut self,
+        id: OrderId,
+    ) -> Result<(Q, Vec<Event<P, Q>>), CancelError> {
+        let mut events = Vec::new();
+        let result = {
+            let mut sink = VecSink {
+                events: &mut events,
+            };
+            self.cancel_with_sink(id, &mut sink)
+        };
+        result.map(|removed| (removed, events))
+    }
+
+    /// Cancels a live order and hands each produced event to `sink` in order.
+    ///
+    /// The allocation-free form of
+    /// [`cancel_with_events`](Engine::cancel_with_events). The callback runs
+    /// synchronously during the command, must be cheap and infallible, and
+    /// must not perform I/O or call back into the engine. Like
+    /// [`cancel_with_events`](Engine::cancel_with_events), this does not
+    /// publish to [`subscribe`](Engine::subscribe) subscribers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CancelError::Unknown`] when no live order carries the
+    /// identity; the callback is not called and the engine is unchanged.
+    pub fn cancel_to<F>(&mut self, id: OrderId, sink: F) -> Result<Q, CancelError>
+    where
+        F: FnMut(Event<P, Q>),
+    {
+        let mut sink = CallbackSink(sink);
+        self.cancel_with_sink(id, &mut sink)
+    }
+
+    fn cancel_with_sink<S>(&mut self, id: OrderId, sink: &mut S) -> Result<Q, CancelError>
+    where
+        S: EventSink<P, Q>,
+    {
         let Some(live) = self.orders.get(&id) else {
             return Err(CancelError::Unknown(id));
         };
@@ -237,25 +472,27 @@ where
         }
 
         let bbo_after = self.bbo();
-        let mut events = vec![EventKind::LevelChanged {
+        let mut emitter = Emitter {
+            sequence: &mut self.sequence,
+            sink,
+        };
+        emitter.emit(EventKind::LevelChanged {
             side,
             price,
             quantity: level_quantity,
-        }];
+        });
         if bbo_after != bbo_before {
-            events.push(EventKind::BboChanged {
+            emitter.emit(EventKind::BboChanged {
                 bid: bbo_after.0,
                 ask: bbo_after.1,
             });
         }
-        events.push(EventKind::Done {
+        emitter.emit(EventKind::Done {
             id,
             reason: DoneReason::Cancelled,
             filled,
             remaining,
         });
-
-        self.publish(events);
 
         Ok(remaining)
     }
@@ -335,202 +572,6 @@ where
         Ok(id)
     }
 
-    fn match_order(
-        &mut self,
-        taker: OrderId,
-        order: &NewOrder<P, Q>,
-        plan: &[(P, Q)],
-        events: &mut Vec<EventKind<P, Q>>,
-    ) -> Q {
-        let maker_side = order.side.opposite();
-        let opposite_best = self.best(order.side);
-        let mut last_bbo = self.bbo();
-        let mut remaining = order.quantity;
-        let mut filled = Q::default();
-
-        let Self {
-            book,
-            orders,
-            queues,
-            ..
-        } = self;
-
-        for &(price, level_quantity) in plan {
-            if remaining.is_zero() {
-                break;
-            }
-
-            let mut level_remaining = level_quantity;
-            let mut pending_done: Vec<(OrderId, Q)> = Vec::new();
-
-            {
-                let queue = queues
-                    .get_mut(&(maker_side, price))
-                    .expect("a planned level has a queue");
-
-                while !level_remaining.is_zero() && remaining.is_positive() {
-                    let maker_id = *queue.front().expect("a planned level has a live order");
-                    let Some(maker) = orders.get(&maker_id) else {
-                        queue.pop_front();
-                        continue;
-                    };
-
-                    let maker_remaining = maker.resting.quantity;
-                    let maker_filled = maker.filled;
-                    let quantity = min(remaining, maker_remaining);
-
-                    remaining = remaining - quantity;
-                    filled = filled + quantity;
-                    level_remaining = level_remaining - quantity;
-
-                    let maker_remaining_after = maker_remaining - quantity;
-                    let maker_filled_after = maker_filled + quantity;
-
-                    let maker = orders.get_mut(&maker_id).expect("a queued order is live");
-                    maker.resting.quantity = maker_remaining_after;
-                    maker.filled = maker_filled_after;
-
-                    if maker_remaining_after.is_zero() {
-                        orders.remove(&maker_id);
-                        queue.pop_front();
-                        pending_done.push((maker_id, maker_filled_after));
-                    }
-
-                    events.push(EventKind::Fill(Fill {
-                        taker,
-                        maker: maker_id,
-                        taker_side: order.side,
-                        price,
-                        quantity,
-                    }));
-                }
-
-                if level_remaining.is_zero() {
-                    queue.clear();
-                }
-            }
-
-            if level_remaining.is_zero() {
-                book.remove_level(maker_side, price)
-                    .expect("a planned level exists");
-                queues.remove(&(maker_side, price));
-            } else {
-                book.set_level(maker_side, price, level_remaining)
-                    .expect("the remaining quantity is positive");
-            }
-
-            events.push(EventKind::LevelChanged {
-                side: maker_side,
-                price,
-                quantity: level_remaining,
-            });
-
-            let maker_best = match maker_side {
-                Side::Bid => book.best_bid(),
-                Side::Ask => book.best_ask(),
-            };
-            let next_bbo = match maker_side {
-                Side::Ask => (opposite_best, maker_best),
-                Side::Bid => (maker_best, opposite_best),
-            };
-            if next_bbo != last_bbo {
-                events.push(EventKind::BboChanged {
-                    bid: next_bbo.0,
-                    ask: next_bbo.1,
-                });
-                last_bbo = next_bbo;
-            }
-
-            for (maker_id, maker_filled) in pending_done {
-                events.push(EventKind::Done {
-                    id: maker_id,
-                    reason: DoneReason::Filled,
-                    filled: maker_filled,
-                    remaining: Q::default(),
-                });
-            }
-        }
-
-        filled
-    }
-
-    fn rest(
-        &mut self,
-        id: OrderId,
-        order: &NewOrder<P, Q>,
-        remaining: Q,
-        filled: Q,
-        events: &mut Vec<EventKind<P, Q>>,
-    ) {
-        let bbo_before = self.bbo();
-        self.book
-            .post(order.side, order.price, remaining)
-            .expect("the residual is positive");
-        let level_quantity = self
-            .book
-            .level(order.side, order.price)
-            .map_or(Q::default(), |level| level.quantity);
-
-        self.orders.insert(
-            id,
-            LiveOrder {
-                resting: RestingOrder {
-                    id,
-                    side: order.side,
-                    price: order.price,
-                    quantity: remaining,
-                },
-                filled,
-            },
-        );
-        self.queues
-            .entry((order.side, order.price))
-            .or_default()
-            .push_back(id);
-
-        events.push(EventKind::Rested {
-            id,
-            price: order.price,
-            remaining,
-        });
-        events.push(EventKind::LevelChanged {
-            side: order.side,
-            price: order.price,
-            quantity: level_quantity,
-        });
-
-        let bbo_after = self.bbo();
-        if bbo_after != bbo_before {
-            events.push(EventKind::BboChanged {
-                bid: bbo_after.0,
-                ask: bbo_after.1,
-            });
-        }
-    }
-
-    fn publish(&mut self, events: Vec<EventKind<P, Q>>) {
-        for kind in events {
-            self.sequence = Sequence::new(
-                self.sequence
-                    .get()
-                    .checked_add(1)
-                    .expect("event sequence exhausted"),
-            );
-            let event = Event {
-                sequence: self.sequence,
-                kind,
-            };
-            let _ = self.broadcast.send(event);
-        }
-    }
-
-    fn best(&self, side: Side) -> Option<Level<P, Q>> {
-        match side {
-            Side::Bid => self.book.best_bid(),
-            Side::Ask => self.book.best_ask(),
-        }
-    }
-
     fn bbo(&self) -> TopOfBook<P, Q> {
         (self.book.best_bid(), self.book.best_ask())
     }
@@ -546,6 +587,187 @@ where
                 .best_bid()
                 .is_some_and(|level| level.price >= price),
         }
+    }
+}
+
+fn match_order<P, Q, S>(
+    book: &mut OrderBook<P, Q>,
+    orders: &mut HashMap<OrderId, LiveOrder<P, Q>>,
+    queues: &mut BTreeMap<(Side, P), VecDeque<OrderId>>,
+    taker: OrderId,
+    order: &NewOrder<P, Q>,
+    plan: &[(P, Q)],
+    emitter: &mut Emitter<'_, S>,
+) -> Q
+where
+    P: Copy + Ord + Sub<Output = P>,
+    Q: CheckedQuantity,
+    S: EventSink<P, Q>,
+{
+    let maker_side = order.side.opposite();
+    let opposite_best = match order.side {
+        Side::Bid => book.best_bid(),
+        Side::Ask => book.best_ask(),
+    };
+    let mut last_bbo = (book.best_bid(), book.best_ask());
+    let mut remaining = order.quantity;
+    let mut filled = Q::default();
+
+    for &(price, level_quantity) in plan {
+        if remaining.is_zero() {
+            break;
+        }
+
+        let mut level_remaining = level_quantity;
+        let mut pending_done: Vec<(OrderId, Q)> = Vec::new();
+
+        {
+            let queue = queues
+                .get_mut(&(maker_side, price))
+                .expect("a planned level has a queue");
+
+            while !level_remaining.is_zero() && remaining.is_positive() {
+                let maker_id = *queue.front().expect("a planned level has a live order");
+                let Some(maker) = orders.get(&maker_id) else {
+                    queue.pop_front();
+                    continue;
+                };
+
+                let maker_remaining = maker.resting.quantity;
+                let maker_filled = maker.filled;
+                let quantity = min(remaining, maker_remaining);
+
+                remaining = remaining - quantity;
+                filled = filled + quantity;
+                level_remaining = level_remaining - quantity;
+
+                let maker_remaining_after = maker_remaining - quantity;
+                let maker_filled_after = maker_filled + quantity;
+
+                let maker = orders.get_mut(&maker_id).expect("a queued order is live");
+                maker.resting.quantity = maker_remaining_after;
+                maker.filled = maker_filled_after;
+
+                if maker_remaining_after.is_zero() {
+                    orders.remove(&maker_id);
+                    queue.pop_front();
+                    pending_done.push((maker_id, maker_filled_after));
+                }
+
+                emitter.emit(EventKind::Fill(Fill {
+                    taker,
+                    maker: maker_id,
+                    taker_side: order.side,
+                    price,
+                    quantity,
+                }));
+            }
+
+            if level_remaining.is_zero() {
+                queue.clear();
+            }
+        }
+
+        if level_remaining.is_zero() {
+            book.remove_level(maker_side, price)
+                .expect("a planned level exists");
+            queues.remove(&(maker_side, price));
+        } else {
+            book.set_level(maker_side, price, level_remaining)
+                .expect("the remaining quantity is positive");
+        }
+
+        emitter.emit(EventKind::LevelChanged {
+            side: maker_side,
+            price,
+            quantity: level_remaining,
+        });
+
+        let maker_best = match maker_side {
+            Side::Bid => book.best_bid(),
+            Side::Ask => book.best_ask(),
+        };
+        let next_bbo = match maker_side {
+            Side::Ask => (opposite_best, maker_best),
+            Side::Bid => (maker_best, opposite_best),
+        };
+        if next_bbo != last_bbo {
+            emitter.emit(EventKind::BboChanged {
+                bid: next_bbo.0,
+                ask: next_bbo.1,
+            });
+            last_bbo = next_bbo;
+        }
+
+        for (maker_id, maker_filled) in pending_done {
+            emitter.emit(EventKind::Done {
+                id: maker_id,
+                reason: DoneReason::Filled,
+                filled: maker_filled,
+                remaining: Q::default(),
+            });
+        }
+    }
+
+    filled
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rest<P, Q, S>(
+    book: &mut OrderBook<P, Q>,
+    orders: &mut HashMap<OrderId, LiveOrder<P, Q>>,
+    queues: &mut BTreeMap<(Side, P), VecDeque<OrderId>>,
+    id: OrderId,
+    order: &NewOrder<P, Q>,
+    remaining: Q,
+    filled: Q,
+    emitter: &mut Emitter<'_, S>,
+) where
+    P: Copy + Ord + Sub<Output = P>,
+    Q: CheckedQuantity,
+    S: EventSink<P, Q>,
+{
+    let bbo_before = (book.best_bid(), book.best_ask());
+    book.post(order.side, order.price, remaining)
+        .expect("the residual is positive");
+    let level_quantity = book
+        .level(order.side, order.price)
+        .map_or(Q::default(), |level| level.quantity);
+
+    orders.insert(
+        id,
+        LiveOrder {
+            resting: RestingOrder {
+                id,
+                side: order.side,
+                price: order.price,
+                quantity: remaining,
+            },
+            filled,
+        },
+    );
+    queues
+        .entry((order.side, order.price))
+        .or_default()
+        .push_back(id);
+
+    emitter.emit(EventKind::Rested {
+        id,
+        price: order.price,
+        remaining,
+    });
+    emitter.emit(EventKind::LevelChanged {
+        side: order.side,
+        price: order.price,
+        quantity: level_quantity,
+    });
+
+    let bbo_after = (book.best_bid(), book.best_ask());
+    if bbo_after != bbo_before {
+        emitter.emit(EventKind::BboChanged {
+            bid: bbo_after.0,
+            ask: bbo_after.1,
+        });
     }
 }
 
