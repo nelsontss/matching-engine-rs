@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- `Engine::submit_with_events` and `Engine::cancel_with_events`: synchronous
+  per-command event collection returning every event in order without using
+  the bounded broadcast ring, so sweeps larger than the ring capacity lose
+  nothing.
+- `Engine::submit_to` and `Engine::cancel_to`: callback variants of the
+  collecting methods that avoid allocating a per-command event vector.
+- All command paths share one internal emit path, so sequences, event order,
+  state transitions and rejections are identical across broadcast and
+  collecting APIs.
+- Tests covering a 1,024-level sweep emitting 4,098 events, parity with the
+  broadcast API, rejected commands, cancel collection, callback streaming and
+  sequence continuation after checkpoint restore.
+
+### Changed
+
+- Collecting methods advance the engine sequence but do not publish to
+  broadcast subscribers; `submit` and `cancel` remain the broadcast sinks.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

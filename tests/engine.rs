@@ -1,8 +1,8 @@
 //! End-to-end behaviour of the public engine API.
 
 use matching_engine_rs::{
-    CancelError, DoneReason, Engine, Event, EventKind, Level, NewOrder, OrderId, Reject, Side,
-    TimeInForce,
+    CancelError, DEFAULT_CAPACITY, DoneReason, Engine, Event, EventKind, Level, NewOrder, OrderId,
+    Reject, Sequence, Side, TimeInForce,
 };
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -692,4 +692,313 @@ fn a_fok_plan_sum_does_not_overflow() {
             quantity: u64::MAX - 1,
         })
     );
+}
+
+#[test]
+fn submit_with_events_collects_a_sweep_larger_than_the_broadcast_ring() {
+    let mut engine: Engine<i64, u64> = Engine::new();
+    for level in 0..1_024i64 {
+        engine
+            .submit_with_events(NewOrder::sell(100 + level, 1))
+            .unwrap();
+    }
+
+    let before = engine.sequence();
+    let (taker, events) = engine
+        .submit_with_events(NewOrder::buy(2_000, 1_024))
+        .unwrap();
+
+    assert!(events.len() > DEFAULT_CAPACITY);
+    let mut expected_sequence = before.get();
+    for event in &events {
+        expected_sequence += 1;
+        assert_eq!(event.sequence, Sequence::new(expected_sequence));
+    }
+    assert_eq!(engine.sequence(), Sequence::new(expected_sequence));
+
+    let mut accepted = 0;
+    let mut fills = 0;
+    let mut rested = 0;
+    let mut done = 0;
+    let mut level_changed = 0;
+    let mut bbo_changed = 0;
+    for event in &events {
+        match event.kind {
+            EventKind::Accepted { .. } => accepted += 1,
+            EventKind::Fill(_) => fills += 1,
+            EventKind::Rested { .. } => rested += 1,
+            EventKind::Done { .. } => done += 1,
+            EventKind::LevelChanged { .. } => level_changed += 1,
+            EventKind::BboChanged { .. } => bbo_changed += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(fills, 1_024);
+    assert_eq!(rested, 0);
+    assert_eq!(done, 1_025);
+    assert_eq!(level_changed, 1_024);
+    assert_eq!(bbo_changed, 1_024);
+    assert_eq!(events.len(), 4_098);
+    assert!(matches!(
+        events.first().map(|event| &event.kind),
+        Some(EventKind::Accepted { id, .. }) if *id == taker
+    ));
+    assert!(matches!(
+        events.last().map(|event| &event.kind),
+        Some(EventKind::Done {
+            id,
+            reason: DoneReason::Filled,
+            ..
+        }) if *id == taker
+    ));
+    assert!(engine.book().is_empty());
+    assert!(engine.order(taker).is_none());
+}
+
+#[test]
+fn collecting_and_broadcast_apis_produce_identical_events_and_state() {
+    let mut broadcast_engine = engine();
+    let mut subscription = broadcast_engine.subscribe();
+    let mut collecting_engine = engine();
+
+    let maker_b = broadcast_engine.submit(NewOrder::sell(100, 5)).unwrap();
+    let (maker_c, maker_events) = collecting_engine
+        .submit_with_events(NewOrder::sell(100, 5))
+        .unwrap();
+    assert_eq!(maker_b, maker_c);
+    assert_eq!(maker_events, drain(&mut subscription));
+
+    let second_b = broadcast_engine.submit(NewOrder::sell(100, 3)).unwrap();
+    let (second_c, second_events) = collecting_engine
+        .submit_with_events(NewOrder::sell(100, 3))
+        .unwrap();
+    assert_eq!(second_b, second_c);
+    assert_eq!(second_events, drain(&mut subscription));
+
+    let taker_b = broadcast_engine.submit(NewOrder::buy(100, 4)).unwrap();
+    let (taker_c, taker_events) = collecting_engine
+        .submit_with_events(NewOrder::buy(100, 4))
+        .unwrap();
+    assert_eq!(taker_b, taker_c);
+    assert_eq!(taker_events, drain(&mut subscription));
+    assert_eq!(
+        broadcast_engine.checkpoint(),
+        collecting_engine.checkpoint()
+    );
+
+    let cancelled_b = broadcast_engine.cancel(maker_b).unwrap();
+    let (cancelled_c, cancel_events) = collecting_engine.cancel_with_events(maker_c).unwrap();
+    assert_eq!(cancelled_b, cancelled_c);
+    assert_eq!(cancel_events, drain(&mut subscription));
+    assert_eq!(
+        broadcast_engine.checkpoint(),
+        collecting_engine.checkpoint()
+    );
+    assert_eq!(
+        broadcast_engine.book().bids().collect::<Vec<_>>(),
+        collecting_engine.book().bids().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        broadcast_engine.book().asks().collect::<Vec<_>>(),
+        collecting_engine.book().asks().collect::<Vec<_>>()
+    );
+
+    assert_eq!(
+        broadcast_engine.submit(NewOrder::buy(100, 0)),
+        Err(Reject::QuantityNotPositive)
+    );
+    assert_eq!(
+        collecting_engine.submit_with_events(NewOrder::buy(100, 0)),
+        Err(Reject::QuantityNotPositive)
+    );
+    assert!(drain(&mut subscription).is_empty());
+    assert_eq!(
+        broadcast_engine.checkpoint(),
+        collecting_engine.checkpoint()
+    );
+}
+
+#[test]
+fn rejected_collecting_commands_emit_nothing_and_leave_state_unchanged() {
+    let mut engine = engine();
+    let mut subscription = engine.subscribe();
+    engine.submit(NewOrder::sell(100, 1)).unwrap();
+    let _ = drain(&mut subscription);
+    let checkpoint = engine.checkpoint();
+    let sequence = engine.sequence();
+    let mut callback_events = Vec::new();
+
+    assert_eq!(
+        engine.submit_with_events(NewOrder::buy(100, 0)),
+        Err(Reject::QuantityNotPositive)
+    );
+    assert_eq!(
+        engine.submit_with_events(NewOrder::buy(100, 2).time_in_force(TimeInForce::PostOnly)),
+        Err(Reject::WouldCross)
+    );
+    assert_eq!(
+        engine.submit_with_events(NewOrder::buy(100, 2).time_in_force(TimeInForce::Fok)),
+        Err(Reject::InsufficientLiquidity)
+    );
+    assert_eq!(
+        engine.cancel_with_events(OrderId::new(999)),
+        Err(CancelError::Unknown(OrderId::new(999)))
+    );
+    assert_eq!(
+        engine.submit_to(NewOrder::buy(100, 0), |event| callback_events.push(event)),
+        Err(Reject::QuantityNotPositive)
+    );
+    assert_eq!(
+        engine.cancel_to(OrderId::new(999), |event| callback_events.push(event)),
+        Err(CancelError::Unknown(OrderId::new(999)))
+    );
+
+    assert!(callback_events.is_empty());
+    assert_eq!(engine.checkpoint(), checkpoint);
+    assert_eq!(engine.sequence(), sequence);
+    assert!(drain(&mut subscription).is_empty());
+
+    let (id, _) = engine.submit_with_events(NewOrder::buy(99, 1)).unwrap();
+    assert_eq!(id, OrderId::new(2));
+}
+
+#[test]
+fn collecting_cancel_paths_match_broadcast() {
+    let mut broadcast_engine = engine();
+    let mut subscription = broadcast_engine.subscribe();
+    let mut collecting_engine = engine();
+    let mut callback_engine = engine();
+
+    let id_b = broadcast_engine.submit(NewOrder::sell(100, 5)).unwrap();
+    let _ = drain(&mut subscription);
+    let (id_c, _) = collecting_engine
+        .submit_with_events(NewOrder::sell(100, 5))
+        .unwrap();
+    let mut callback_events = Vec::new();
+    let id_cb = callback_engine
+        .submit_to(NewOrder::sell(100, 5), |event| callback_events.push(event))
+        .unwrap();
+    callback_events.clear();
+    assert_eq!(id_b, id_c);
+    assert_eq!(id_b, id_cb);
+
+    let removed_b = broadcast_engine.cancel(id_b).unwrap();
+    let broadcast_events = drain(&mut subscription);
+    let (removed_c, collecting_events) = collecting_engine.cancel_with_events(id_c).unwrap();
+    let removed_cb = callback_engine
+        .cancel_to(id_cb, |event| callback_events.push(event))
+        .unwrap();
+
+    assert_eq!(removed_b, 5);
+    assert_eq!(removed_b, removed_c);
+    assert_eq!(removed_b, removed_cb);
+    assert_eq!(collecting_events, broadcast_events);
+    assert_eq!(callback_events, broadcast_events);
+    assert_eq!(
+        broadcast_engine.checkpoint(),
+        collecting_engine.checkpoint()
+    );
+    assert_eq!(broadcast_engine.checkpoint(), callback_engine.checkpoint());
+    assert!(
+        collecting_events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Done { .. }))
+    );
+}
+
+#[test]
+fn submit_to_streams_the_same_events_as_submit_with_events() {
+    let mut collecting = engine();
+    let mut callback_engine = engine();
+    let (_, setup_events) = collecting
+        .submit_with_events(NewOrder::sell(100, 3))
+        .unwrap();
+    let mut callback_events = Vec::new();
+    callback_engine
+        .submit_to(NewOrder::sell(100, 3), |event| callback_events.push(event))
+        .unwrap();
+    assert_eq!(callback_events, setup_events);
+    callback_events.clear();
+
+    let (taker_a, events_a) = collecting
+        .submit_with_events(NewOrder::buy(100, 5))
+        .unwrap();
+    let taker_b = callback_engine
+        .submit_to(NewOrder::buy(100, 5), |event| callback_events.push(event))
+        .unwrap();
+
+    assert_eq!(taker_a, taker_b);
+    assert_eq!(callback_events, events_a);
+    assert_eq!(collecting.checkpoint(), callback_engine.checkpoint());
+}
+
+#[test]
+fn collecting_sequences_continue_after_restore() {
+    let mut original = engine();
+    original.submit_with_events(NewOrder::sell(100, 5)).unwrap();
+    original.submit_with_events(NewOrder::sell(101, 5)).unwrap();
+    let checkpoint = original.checkpoint();
+
+    let mut restored = Engine::<i64, u64>::restore(checkpoint).unwrap();
+    let restored_sequence = restored.sequence();
+    let (maker, submit_events) = restored.submit_with_events(NewOrder::sell(102, 5)).unwrap();
+    assert_eq!(
+        submit_events.first().map(|event| event.sequence),
+        Some(Sequence::new(restored_sequence.get() + 1))
+    );
+    let after_submit = restored.sequence();
+    assert_eq!(
+        submit_events.last().map(|event| event.sequence),
+        Some(after_submit)
+    );
+
+    let (removed, cancel_events) = restored.cancel_with_events(maker).unwrap();
+    assert_eq!(removed, 5);
+    let mut expected = after_submit.get();
+    for event in &cancel_events {
+        expected += 1;
+        assert_eq!(event.sequence, Sequence::new(expected));
+    }
+    assert_eq!(restored.sequence(), Sequence::new(expected));
+
+    let mut live = engine();
+    live.submit_with_events(NewOrder::sell(100, 5)).unwrap();
+    live.submit_with_events(NewOrder::sell(101, 5)).unwrap();
+    let live_maker = live.submit_with_events(NewOrder::sell(102, 5)).unwrap().0;
+    assert_eq!(live.cancel_with_events(live_maker).unwrap().0, 5);
+    assert_eq!(restored.checkpoint(), live.checkpoint());
+}
+
+#[test]
+fn collecting_methods_do_not_publish_to_broadcast_subscribers() {
+    let mut engine = engine();
+    let mut subscription = engine.subscribe();
+
+    let (id, events) = engine.submit_with_events(NewOrder::buy(100, 1)).unwrap();
+    assert!(!events.is_empty());
+    assert!(matches!(subscription.try_recv(), Err(TryRecvError::Empty)));
+
+    engine.cancel_with_events(id).unwrap();
+    assert!(matches!(subscription.try_recv(), Err(TryRecvError::Empty)));
+
+    let mut callback_events = Vec::new();
+    engine
+        .submit_to(NewOrder::buy(101, 1), |event| callback_events.push(event))
+        .unwrap();
+    assert!(!callback_events.is_empty());
+    assert!(matches!(subscription.try_recv(), Err(TryRecvError::Empty)));
+
+    let broadcast_id = engine.submit(NewOrder::buy(102, 1)).unwrap();
+    let broadcast_events = drain(&mut subscription);
+    assert_eq!(
+        broadcast_events.first().map(|event| event.sequence),
+        Some(Sequence::new(
+            engine.sequence().get() - broadcast_events.len() as u64 + 1
+        ))
+    );
+    assert!(matches!(
+        broadcast_events.first().map(|event| &event.kind),
+        Some(EventKind::Accepted { id, .. }) if *id == broadcast_id
+    ));
 }
